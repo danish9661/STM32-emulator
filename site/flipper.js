@@ -20,7 +20,7 @@
 // Key GPIOs censused from the firmware ELF gpio_button_* structs
 // ({GPIOx base, mask} pairs in .rodata):
 //   up PB10 · down PC6 · left PB11 · right PB12 · ok PH3 · back PC13
-//   speaker PB8 (TIM16_CH1) · vibro PA8 · display DC PB1 (CS PC3 AF-NSS wire)
+//   speaker PB8 (TIM16_CH1) · vibro PA8 · display DC PB1 · display CS PC11
 // Buttons are active-low with pull-up idle (guest configures pull-ups;
 // we drive idle-high explicitly, press = low, like components.js Button).
 //
@@ -604,7 +604,7 @@ async function runPhases(firmware, token) {
       tb: false, // interp: TB corrupts/stalls FreeRTOS run phase at every delivery regime tried (§§319-338); admission serves node/other guests
       ext_devices: {
         i2cDevices: [gauge, charger],
-        st756x: { spi: 'SPI2', cs: 'PC3', dc: 'PB1' },
+        st756x: { spi: 'SPI2', cs: 'PC11', dc: 'PB1' },
         spiRegfiles,
         spiDevices: [spi1Tap],
         ...(sdImgCache ? { spi_sd: [{ peripheral: 'SPI2', blocks: sdImgCache.length >>> 9, cs: 'PC12', data: sdImgCache }] } : {}),

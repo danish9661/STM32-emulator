@@ -724,19 +724,8 @@ export async function createEmulator(opts) {
     if (ext_devices.tft) {
         spi_tap(ext_devices.tft.spi || 'SPI2', ext_devices.tft.cs || null, ext_devices.tft.dc || null);
     }
-    let st756xSdTapIdx = -1;
     if (ext_devices.st756x) {
         spi_tap(ext_devices.st756x.spi || 'SPI2', ext_devices.st756x.cs || null, ext_devices.st756x.dc || null);
-        // When an SPI SD card shares the same bus (e.g. Flipper Zero SPI2:
-        // LCD PC3 + microSD PC12), tap the SD CS line so processSt756x drops
-        // every byte transferred while SD CS is asserted — even if the LCD CS
-        // is left in AF/hardware-NSS mode.
-        const lcdSpi = ext_devices.st756x.spi || 'SPI2';
-        const sharedSd = (ext_devices.spi_sd || []).find((c) => (c.peripheral || 'SPI2') === lcdSpi && c.cs);
-        if (sharedSd) {
-            st756xSdTapIdx = 1;
-            spi_tap(lcdSpi, sharedSd.cs, null);
-        }
     }
     // Custom SPI/I2C devices (site/components.js-style embedder devices):
     // { peripheral, cs?, dc?, handler(events, push) } / { peripheral, address, handler }.
@@ -929,7 +918,7 @@ export async function createEmulator(opts) {
     };
 
     const st756x = ext_devices.st756x ? {
-        w: 128, h: 64, col: 0, page: 0, sdCs: false,
+        w: 128, h: 64, col: 0, page: 0,
         fb: new Uint8Array(128 * 8), frame: 0, bytes: 0,
     } : null;
     const st756xSpi = ext_devices.st756x ? (ext_devices.st756x.spi || 'SPI2') : null;
@@ -937,18 +926,13 @@ export async function createEmulator(opts) {
     // from the guest's SPI2 traffic): DC=0 command bytes (0xB0+page sets the
     // page, 0x10/0x00 set column hi/lo nibbles), DC=1 data bytes land at
     // fb[page*128+col] (one vertical 8-pixel column per byte, bit0 = top).
-    // When a shared-bus SD card tap is attached, drop bytes while SD CS is
-    // asserted; otherwise remain framing-free for AF/hardware-NSS LCD CS.
+    // Hardware CS gating is enforced by spi_tap (e.g. PC11 for Flipper Zero
+    // DISPLAY_CS), so shared-bus SD transfers and trailing 0xFF clocks are
+    // ignored just like real silicon.
     const processSt756x = (events) => {
         if (!st756x) return;
         for (const ev of events) {
-            if (ev & 0x80000000) {
-                if (st756xSdTapIdx >= 0 && ((ev >>> 24) & 0x1F) === st756xSdTapIdx) {
-                    st756x.sdCs = !!(ev & 0x40000000);
-                }
-                continue;
-            }
-            if (st756x.sdCs) continue;
+            if (ev & 0x80000000) continue;
             const dc = (ev >> 29) & 1;
             const b = ev & 0xFF;
             if (!dc) {                                  // command byte
