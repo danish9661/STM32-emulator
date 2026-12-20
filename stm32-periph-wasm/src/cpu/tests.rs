@@ -3121,6 +3121,29 @@ fn dwt_cyccnt_counts_instructions() {
 }
 
 #[test]
+fn fused_dwt_delay_loop_advances_exact() {
+    let _g = lock_boot();
+    let (mut cpu, mut mem) = boot(include_bytes!("../../../firmware/blinky/blinky.bin"));
+    let sys = crate::sys();
+    // 0x20002000: ldr r2,[r1,#4]; subs r2,r2,r4; cmp r2,r3; blo 0x20002000; nop
+    let code: [u16; 5] = [0x684A, 0x1B12, 0x429A, 0xD3FB, 0xBF00];
+    for (i, h) in code.iter().enumerate() {
+        mem.write16(0x2000_2000 + (i as u32) * 2, *h);
+    }
+    mem.write32(0xE000_EDFC, 1 << 24); // DEMCR.TRCENA
+    mem.write32(0xE000_1000, 1);       // DWT_CTRL.CYCCNTENA
+    mem.write32(0xE000_1004, 100);     // DWT_CYCCNT
+    cpu.regs.r[1] = 0xE000_1000;
+    cpu.regs.r[3] = 4000; // limit
+    cpu.regs.r[4] = 100;  // start
+    cpu.regs.r[15] = 0x2000_2001;
+    let got = super::thumb::fused_dwt_delay_loop(&mut cpu, sys, &mut mem, 0x2000_2000, 0x684A, 10000, 0);
+    assert!(got >= 8, "expected fused iterations, got {got}");
+    assert_eq!(cpu.regs.r[15], 0x2000_2001);
+    assert_eq!(cpu.regs.r[2], got - 3);
+}
+
+#[test]
 fn msr_basepri_max_semantics() {
     // MSR BASEPRI,R0 (F380 8811) sets the mask; BASEPRI_MAX (F380 8812)
     // only ever raises it; MRS (F3EF 8111) reads it back. Encodings per

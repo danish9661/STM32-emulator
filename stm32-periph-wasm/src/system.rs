@@ -1757,6 +1757,10 @@ pub fn drain_csi_frame_jobs(mem: &mut dyn crate::peripherals::alif_csi::CsiMem) 
 static DCMI_SYNC_VSYNC: AtomicBool = AtomicBool::new(true);
 static DCMI_SYNC_HSYNC: AtomicBool = AtomicBool::new(true);
 static DCMI_PCLK_DIV: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+/// WB55 RCC_CCIPR.LPTIM1SEL[19:18] == 3 (LSE 32.768 kHz).
+static LPTIM1_LSE: AtomicBool = AtomicBool::new(false);
+pub(crate) fn lptim1_lse() -> bool { LPTIM1_LSE.load(Ordering::Relaxed) }
+pub(crate) fn set_lptim1_lse(v: bool) { LPTIM1_LSE.store(v, Ordering::Relaxed); }
 pub(crate) fn dcmi_sync_vsync() -> bool { DCMI_SYNC_VSYNC.load(Ordering::Relaxed) }
 fn dcmi_sync_hsync() -> bool { DCMI_SYNC_HSYNC.load(Ordering::Relaxed) }
 fn dcmi_pclk_div() -> u32 { DCMI_PCLK_DIV.load(Ordering::Relaxed).max(1) }
@@ -2644,6 +2648,7 @@ pub fn reset_globals() {
     DCMI_SYNC_VSYNC.store(true, Relaxed);
     DCMI_SYNC_HSYNC.store(true, Relaxed);
     DCMI_PCLK_DIV.store(1, Relaxed);
+    LPTIM1_LSE.store(false, Relaxed);
     // Watchdog reset-cause bits are per-boot state: a fresh instance is a
     // fresh power-on, so stale IWDGRSTF/WWDGRSTF must not survive into it.
     // (Within one instance they persist until the firmware's RMVF write —

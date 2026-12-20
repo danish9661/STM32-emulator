@@ -1796,8 +1796,22 @@ impl Rcc {
             0x30 => self.ahb3rstr = value,
             0x38 => { // APB1RSTR1 -> canonical apb1rstr bits 0,14,21,31
                 let m = (1 << 0) | (1 << 14) | (1 << 21) | (1 << 31);
+                let prev = self.apb1rstr;
                 self.apb1rstr = (self.apb1rstr & !m) | (value & m);
                 if self.l4_layout { self.wb_store.insert(offset, value); }
+                // Rising LPTIM1RST (bit 31) resets LPTIM1 to SVD reset state
+                // and clears any latched pending IRQ (RM0434).
+                if (prev & (1 << 31)) == 0 && (value & (1 << 31)) != 0 && !self.l4_layout {
+                    for slot in &sys.p.peripherals {
+                        if let Ok(mut b) = slot.peripheral.try_borrow_mut() {
+                            if let Some(l) = b.as_any_mut().downcast_mut::<super::lptim::Lptim>() {
+                                if l.irq_num() == 47 {
+                                    l.reset_hw(sys);
+                                }
+                            }
+                        }
+                    }
+                }
             }
             0x40 => { // APB2RSTR
                 let mut r = self.apb2rstr & !((1 << 9) | (1 << 12) | (1 << 0) | (1 << 4));
@@ -1860,6 +1874,10 @@ impl Rcc {
             }
             0x78 => self.apb1lpenr = value,
             0x80 => self.apb2lpenr = value,
+            0x88 => { // CCIPR: LPTIM1SEL[19:18] == 3 selects LSE (32.768 kHz)
+                self.wb_store.insert(offset, value);
+                crate::system::set_lptim1_lse(((value >> 18) & 3) == 3);
+            }
             0x90 => { // BDCR (shared bits canonical; settle logic as F4 arm)
                 self.wb_bdcr_hi = value & ((0x3 << 3) | (1 << 5) | (1 << 6) | (1 << 24) | (1 << 25));
                 self.bdcr = value & 0x0001_8305;

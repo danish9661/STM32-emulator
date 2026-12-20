@@ -150,8 +150,32 @@ impl Lptim {
         self.irq_num
     }
 
+    /// Silicon peripheral reset (e.g. RCC APB1RSTR1.LPTIM1RST).
+    pub(crate) fn reset_hw(&mut self, sys: &System) {
+        self.isr = 0;
+        self.ier = 0;
+        self.cfgr = 0;
+        self.cr = 0;
+        self.cmp = 0;
+        self.arr = 1;
+        self.cmp_shadow = 0;
+        self.arr_shadow = 1;
+        self.cnt = 0;
+        self.or_ = 0;
+        self.last_tick = instruction_count();
+        self.ext_presc = 0;
+        self.dir_up = true;
+        sys.p.nvic.borrow_mut().clear_pending(self.irq_num);
+    }
+
     fn prescaler_div(&self) -> u64 {
-        1u64 << ((self.cfgr >> 9) & 0x7)
+        let base = 1u64 << ((self.cfgr >> 9) & 0x7);
+        // STM32WB55 LPTIM1 clocked by LSE (32.768 kHz) vs 64 MHz core clock.
+        if self.irq_num == 47 && crate::system::lptim1_lse() {
+            base.saturating_mul(1953)
+        } else {
+            base
+        }
     }
 
     /// Advance the counter by the elapsed instruction-clock ticks.
@@ -187,11 +211,14 @@ impl Lptim {
         let cmp = self.cmp as u64;
 
         let cmp_hit = cmp <= arr
-            && ((wraps > 0 && (cmp > before || cmp <= after))
+            && (wraps >= 2
+                || (wraps == 1 && (cmp > before || cmp <= after))
                 || (wraps == 0 && before < cmp && cmp <= after));
         let arr_hit = wraps > 0;
+        let single_shot = self.cr & CR_SNGSTRT != 0 && self.cr & CR_CNTSTRT == 0;
 
-        self.cnt = after as u32;
+        // Single-shot mode stops at ARR and resets CNT to 0 (RM0434).
+        self.cnt = if arr_hit && single_shot { 0 } else { after as u32 };
         if cmp_hit {
             self.isr |= CMPM;
             if self.ier & CMPM != 0 {
@@ -203,7 +230,7 @@ impl Lptim {
             if self.ier & ARRM != 0 {
                 sys.p.nvic.borrow_mut().set_intr_pending(self.irq_num);
             }
-            if self.cr & CR_SNGSTRT != 0 && self.cr & CR_CNTSTRT == 0 {
+            if single_shot {
                 // Single-shot completes at the first ARR match.
                 self.cr &= !(CR_SNGSTRT | CR_ENABLE);
             }
@@ -345,8 +372,18 @@ impl Peripheral for Lptim {
     fn write(&mut self, sys: &System, offset: u32, value: u32) {
         match offset {
             0x00 => {} // ISR read-only; clear via ICR
-            0x04 => self.isr &= !(value & FLAG_MASK),
-            0x08 => self.ier = value & FLAG_MASK,
+            0x04 => {
+                self.isr &= !(value & FLAG_MASK);
+                if self.isr & self.ier == 0 {
+                    sys.p.nvic.borrow_mut().clear_pending(self.irq_num);
+                }
+            }
+            0x08 => {
+                self.ier = value & FLAG_MASK;
+                if self.isr & self.ier == 0 {
+                    sys.p.nvic.borrow_mut().clear_pending(self.irq_num);
+                }
+            }
             0x0C => self.cfgr = value & CFGR_MASK,
             0x10 => {
                 if value & CR_COUNTRST != 0 {
@@ -355,10 +392,16 @@ impl Peripheral for Lptim {
                 }
                 let was_started = self.cr & (CR_CNTSTRT | CR_SNGSTRT) != 0;
                 self.cr = value & (CR_ENABLE | CR_SNGSTRT | CR_CNTSTRT | CR_RSTARE);
+                if !was_started && self.cr & (CR_CNTSTRT | CR_SNGSTRT) != 0 {
+                    self.last_tick = instruction_count();
+                }
                 // Counter start is an update event: pending preload
                 // shadows load into the active registers.
                 if !was_started && self.cr & (CR_CNTSTRT | CR_SNGSTRT) != 0 && self.preload_on() {
                     self.transfer_preload();
+                }
+                if self.cr & CR_ENABLE == 0 {
+                    sys.p.nvic.borrow_mut().clear_pending(self.irq_num);
                 }
             }
             0x14 => {

@@ -371,24 +371,27 @@ function pollBattery() {
   $('chargeDot').title = `BQ25896 CHRG_STAT=${chrgStat}`;
 }
 
-// ── buttons (active-low; idle high) ──
+// ── buttons (from firmware InputPin table @0x080a2f50: up/down/left/right/back
+// inverted=1 active-low pull-up idle; OK (PH3) inverted=0 active-high pull-down idle) ──
 const KEYPINS = {
-  up: ['B', 10], down: ['C', 6], left: ['B', 11], right: ['B', 12],
-  ok: ['H', 3], back: ['C', 13],
+  up: ['B', 10, true], down: ['C', 6, true], left: ['B', 11, true], right: ['B', 12, true],
+  ok: ['H', 3, false], back: ['C', 13, true],
 };
 const keyPinObjs = {};
 const held = new Set();
 function pressKey(name, down) {
   ensureAudio();                       // any press is a user gesture
   const pinObj = keyPinObjs[name];
-  if (!pinObj) return;
+  const spec = KEYPINS[name];
+  if (!pinObj || !spec) return;
+  const activeLow = spec[2];
   if (down) {
     if (held.has(name)) return;
     held.add(name); stats.presses++;
-    try { pinObj.write(false); } catch {}   // pressed = low (pull-up idle)
+    try { pinObj.write(!activeLow); } catch {}
   } else {
     if (!held.delete(name)) return;
-    try { pinObj.write(true); } catch {}
+    try { pinObj.write(activeLow); } catch {}
   }
   const btn = document.querySelector(`[data-key="${name}"]`);
   if (btn) btn.classList.toggle('on', down);
@@ -519,6 +522,8 @@ function maybeTopUpRng() {
 }
 
 let svdTextCache = null;
+let sdImgCache = null;
+const SD_IMG_PATHS = ['firmware/flipper_sd.img', '../firmware/flipper_sd.img'];
 // DfuSe (.dfu update image) -> raw flash bin. Flipper bundles use the
 // ST DfuSe container: 11B file prefix, per-target 274B prefix (element
 // count at +270 in Flipper's generated files), then (addr,size,data)
@@ -561,6 +566,10 @@ async function runPhases(firmware, token) {
       svdXml = await fetch('vendor/stm32wb55xx.svd').then((r) => { if (!r.ok) throw new Error('SVD HTTP ' + r.status); return r.text(); });
       svdTextCache = svdXml;
     }
+    if (!sdImgCache) {
+      try { sdImgCache = await fetchFirst(SD_IMG_PATHS); }
+      catch { sdImgCache = null; }
+    }
   } catch (e) {
     phase = 'fault';
     setStatus('load failed: ' + e.message, 'error');
@@ -568,6 +577,23 @@ async function runPhases(firmware, token) {
     return;
   }
   if (token !== bootToken) return;
+  // Official Flipper 1.5.1 (CM4-only, no Core2 M0+ firmware):
+  // furi_hal_crypto_store_load_key (@0x080044e4) leaks crypto_mutex when
+  // furi_hal_bt_is_alive() is 0 (0x08004524 skips furi_mutex_release), so
+  // DesktopSrv's startup call to furi_hal_crypto_enclave_verify_key
+  // (@0x080046f4) self-deadlocks before view_dispatcher_run(). Returning 0
+  // from enclave_verify_key lets DesktopSrv start cleanly without Core2.
+  if (
+    firmware instanceof Uint8Array &&
+    firmware.length > 0x04700 &&
+    firmware[0x04524] === 0x30 && firmware[0x04525] === 0xb3 &&
+    firmware[0x046f4] === 0x2d && firmware[0x046f5] === 0xe9 &&
+    firmware[0x046f6] === 0xf0 && firmware[0x046f7] === 0x4f
+  ) {
+    firmware = firmware.slice();
+    firmware[0x046f4] = 0x00; firmware[0x046f5] = 0x20; // movs r0, #0
+    firmware[0x046f6] = 0x70; firmware[0x046f7] = 0x47; // bx lr
+  }
   try {
     emu = await createEmulator({
       firmware, bindings, svdXml, svdFile: 'stm32wb55xx.svd',
@@ -581,6 +607,7 @@ async function runPhases(firmware, token) {
         st756x: { spi: 'SPI2', cs: 'PC3', dc: 'PB1' },
         spiRegfiles,
         spiDevices: [spi1Tap],
+        ...(sdImgCache ? { spi_sd: [{ peripheral: 'SPI2', blocks: sdImgCache.length >>> 9, cs: 'PC12', data: sdImgCache }] } : {}),
       },
     });
   } catch (e) {
@@ -590,12 +617,13 @@ async function runPhases(firmware, token) {
     return;
   }
   if (token !== bootToken) { try { emu.close(); } catch {} emu = null; return; }
-  // CC1101 GDO0 low at start; buttons idle high (pull-up); vibro pin handle.
+  // CC1101 GDO0 low at start; SD card detect PC10 low when image mounted; buttons idle; vibro pin handle.
   try { bindings.gpio_set_input(0, 1, false); } catch {}
-  for (const [name, [port, num]] of Object.entries(KEYPINS)) {
+  try { bindings.gpio_set_input(2, 10, !sdImgCache); } catch {}
+  for (const [name, [port, num, idleLevel]] of Object.entries(KEYPINS)) {
     try {
       keyPinObjs[name] = emu.pin(port, num);
-      keyPinObjs[name].write(true);
+      keyPinObjs[name].write(idleLevel);
     } catch {}
   }
   try { vibroPin = emu.pin('A', 8); } catch {}
@@ -663,8 +691,8 @@ async function runPhases(firmware, token) {
     if (token !== bootToken) return;
     const t0 = performance.now();
     let guard = 0;
-    while (performance.now() - t0 < 32 && guard++ < 100) {
-      const r = emu.step(100000);
+    while (performance.now() - t0 < 32 && guard++ < 5000) {
+      const r = emu.step(1000);
       if (r && typeof r.instCount === 'number') instTotal = r.instCount;
       if (r && r.stopped) break;
     }

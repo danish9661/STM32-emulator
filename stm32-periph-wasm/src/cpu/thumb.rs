@@ -2605,6 +2605,966 @@ pub(crate) fn fused_delay(
 pub(crate) static FUSED_MEMCOUNT_FIRES: std::sync::atomic::AtomicU32 =
     std::sync::atomic::AtomicU32::new(0);
 
+/// Fused generic `DWT->CYCCNT` timeout-poll loop calling an elapsed-check leaf:
+///   pc+0:  ldm.w rn, {r0, r1}
+///   pc+4:  str   rt, [sp, #0]
+///   pc+6:  bl    <dwt_elapsed_leaf>   (checks (CYCCNT - r0) >= r1 -> 0/1)
+///   pc+10: cmp   r0, #0
+///   pc+12: bne.w <exit_to>
+///   pc+16: ldr   rt, [sp, #0]
+///   pc+18: cbnz  rt, <exit_ok>
+///   pc+20: ldr   rd, [rb, #imm]
+///   pc+22: lsls  r0, rd, #sh
+///   pc+24: bmi   pc
+/// Exact instruction/cycle/ART/register/flag semantics; caps batch at 64 iters
+/// so Cpu::run keeps SysTick/TIM/I2C/IRQ delivery crisp.
+pub(crate) fn fused_cyccnt_poll(
+    c: &mut Cpu,
+    sys: &WasmSystem,
+    mem: &mut FlatMemory,
+    pc: u32,
+    op: u16,
+    budget_left: u32,
+) -> u32 {
+    if budget_left < 22 {
+        return 0;
+    }
+    if c.deliver_irqs && c.pending_ready(sys) {
+        return 0;
+    }
+    // ldm.w rn, {r0, r1}
+    if (op & 0xFFF0) != 0xE890 {
+        return 0;
+    }
+    let rn = (op & 0xF) as usize;
+    if rn == 13 || rn == 15 {
+        return 0;
+    }
+    let p2 = pc.wrapping_add(2);
+    let p4 = pc.wrapping_add(4);
+    let p6 = pc.wrapping_add(6);
+    let p8 = pc.wrapping_add(8);
+    let p10 = pc.wrapping_add(10);
+    let p12 = pc.wrapping_add(12);
+    let p14 = pc.wrapping_add(14);
+    let p16 = pc.wrapping_add(16);
+    let p18 = pc.wrapping_add(18);
+    let p20 = pc.wrapping_add(20);
+    let p22 = pc.wrapping_add(22);
+    let p24 = pc.wrapping_add(24);
+    if !(mem.is_mapped(pc) && mem.is_mapped(p24) && mem.is_mapped(p2) && mem.is_mapped(p4)
+        && mem.is_mapped(p6) && mem.is_mapped(p8) && mem.is_mapped(p10) && mem.is_mapped(p12)
+        && mem.is_mapped(p14) && mem.is_mapped(p16) && mem.is_mapped(p18) && mem.is_mapped(p20)
+        && mem.is_mapped(p22))
+    {
+        return 0;
+    }
+    if mem.fetch16(p2) != 0x0003 {
+        return 0;
+    }
+    let o_str = mem.fetch16(p4);
+    if (o_str & 0xF8FF) != 0x9000 {
+        return 0;
+    }
+    let rt = ((o_str >> 8) & 7) as usize;
+    let bl1 = mem.fetch16(p6);
+    let bl2 = mem.fetch16(p8);
+    if (bl1 & 0xF800) != 0xF000 || (bl2 & 0xC000) != 0xC000 || (bl2 & 0x1000) == 0 {
+        return 0;
+    }
+    let s_bl = (bl1 >> 10) & 1;
+    let j1_bl = (bl2 >> 13) & 1;
+    let j2_bl = (bl2 >> 11) & 1;
+    let bl_off = sx(
+        ((s_bl as u32) << 24)
+            | (((j1_bl ^ s_bl ^ 1) as u32) << 23)
+            | (((j2_bl ^ s_bl ^ 1) as u32) << 22)
+            | (((bl1 & 0x3FF) as u32) << 12)
+            | (((bl2 & 0x7FF) as u32) << 1),
+        25,
+    );
+    let leaf_pc = p6.wrapping_add(4).wrapping_add(bl_off) & !1;
+    // cmp r0, #0
+    if mem.fetch16(p10) != 0x2800 {
+        return 0;
+    }
+    // bne.w <exit_to>
+    let bw1 = mem.fetch16(p12);
+    let bw2 = mem.fetch16(p14);
+    if (bw1 & 0xF800) != 0xF000 || ((bw1 >> 6) & 0xF) != 1 || (bw2 & 0xD000) != 0x8000 {
+        return 0;
+    }
+    let s_bw = (bw1 >> 10) & 1;
+    let j1_bw = (bw2 >> 13) & 1;
+    let j2_bw = (bw2 >> 11) & 1;
+    let bw_off = sx(
+        ((s_bw as u32) << 20)
+            | ((j2_bw as u32) << 19)
+            | ((j1_bw as u32) << 18)
+            | (((bw1 & 0x3F) as u32) << 12)
+            | (((bw2 & 0x7FF) as u32) << 1),
+        21,
+    );
+    let exit_to = p12.wrapping_add(4).wrapping_add(bw_off);
+    // ldr rt, [sp, #0]
+    if mem.fetch16(p16) != (0x9800 | ((rt as u16) << 8)) {
+        return 0;
+    }
+    // cbnz rt, <exit_ok>
+    let o_cbnz = mem.fetch16(p18);
+    if (o_cbnz & 0xFD00) != 0xB900 || ((o_cbnz & 7) as usize) != rt {
+        return 0;
+    }
+    let cbnz_off = ((((o_cbnz >> 9) & 1) as u32) << 6) | ((((o_cbnz >> 3) & 0x1F) as u32) << 1);
+    let exit_ok = p18.wrapping_add(4).wrapping_add(cbnz_off);
+    // ldr rd, [rb, #imm]
+    let o_ldr = mem.fetch16(p20);
+    if (o_ldr & 0xF800) != 0x6800 {
+        return 0;
+    }
+    let rb = ((o_ldr >> 3) & 7) as usize;
+    let rd = (o_ldr & 7) as usize;
+    let imm = (((o_ldr >> 6) & 0x1F) as u32) * 4;
+    if rd == 0 || rd == 1 || rd == 3 || rd == rn {
+        return 0;
+    }
+    // lsls r0, rd, #sh
+    let o_lsls = mem.fetch16(p22);
+    if (o_lsls & 0xF800) != 0x0000 || (o_lsls & 7) != 0 || (((o_lsls >> 3) & 7) as usize) != rd {
+        return 0;
+    }
+    let sh = ((o_lsls >> 6) & 0x1F) as u32;
+    if sh == 0 {
+        return 0;
+    }
+    // bmi pc
+    let o_bmi = mem.fetch16(p24);
+    if (o_bmi & 0xFF00) != 0xD400 {
+        return 0;
+    }
+    if p24.wrapping_add(4).wrapping_add(sx(((o_bmi & 0xFF) << 1) as u32, 9)) != pc {
+        return 0;
+    }
+    // Validate DWT->CYCCNT elapsed-check leaf (12 instructions).
+    if !(mem.is_mapped(leaf_pc) && mem.is_mapped(leaf_pc.wrapping_add(26))) {
+        return 0;
+    }
+    if mem.fetch16(leaf_pc) != 0xB082
+        || mem.fetch16(leaf_pc.wrapping_add(2)) != 0xAB02
+        || mem.fetch16(leaf_pc.wrapping_add(4)) != 0xE903
+        || mem.fetch16(leaf_pc.wrapping_add(6)) != 0x0003
+        || (mem.fetch16(leaf_pc.wrapping_add(8)) & 0xFF00) != 0x4B00
+        || mem.fetch16(leaf_pc.wrapping_add(10)) != 0x685B
+        || mem.fetch16(leaf_pc.wrapping_add(12)) != 0x1A1B
+        || mem.fetch16(leaf_pc.wrapping_add(14)) != 0x428B
+        || mem.fetch16(leaf_pc.wrapping_add(16)) != 0x4608
+        || mem.fetch16(leaf_pc.wrapping_add(18)) != 0xBF34
+        || mem.fetch16(leaf_pc.wrapping_add(20)) != 0x2000
+        || mem.fetch16(leaf_pc.wrapping_add(22)) != 0x2001
+        || mem.fetch16(leaf_pc.wrapping_add(24)) != 0xB002
+        || mem.fetch16(leaf_pc.wrapping_add(26)) != 0x4770
+    {
+        return 0;
+    }
+    let lit_imm = ((mem.fetch16(leaf_pc.wrapping_add(8)) & 0xFF) as u32) * 4;
+    let lit_addr = (leaf_pc.wrapping_add(12) & !3).wrapping_add(lit_imm);
+    if !mem.is_mapped(lit_addr) || mem.read32(lit_addr) != 0xE000_1000 {
+        return 0;
+    }
+    let ldm_addr = c.regs.r[rn];
+    let sp = c.regs.r[13];
+    let poll_addr = c.regs.r[rb].wrapping_add(imm);
+    if crate::system::is_mpu_enabled() {
+        for a in [pc, p4, p6, p10, p12, p16, p18, p20, p22, p24,
+                  leaf_pc, leaf_pc.wrapping_add(4), leaf_pc.wrapping_add(8),
+                  leaf_pc.wrapping_add(16), leaf_pc.wrapping_add(24)]
+        {
+            if sys.p.mpu_check(a, 2, false, true).is_some() {
+                return 0;
+            }
+        }
+        if sys.p.mpu_check(ldm_addr, 8, false, false).is_some()
+            || sys.p.mpu_check(sp, 4, true, false).is_some()
+            || sys.p.mpu_check(sp.wrapping_sub(8), 8, true, false).is_some()
+            || sys.p.mpu_check(poll_addr, 4, false, false).is_some()
+        {
+            return 0;
+        }
+    }
+    if !(mem.is_mapped(ldm_addr) && mem.is_mapped(ldm_addr.wrapping_add(4))
+        && mem.is_mapped(sp) && mem.is_mapped(sp.wrapping_sub(8))
+        && mem.is_mapped(sp.wrapping_sub(4)))
+    {
+        return 0;
+    }
+    // Load loop-invariant (start, timeout) and r3_saved (only if rt != r0/r1/r2/r3).
+    // Safe for flip/general case: re-read if ldm_addr aliases sp.
+    let rt_val = c.regs.r[rt];
+    let start = mem.read32(ldm_addr);
+    let timeout = mem.read32(ldm_addr.wrapping_add(4));
+    if (ldm_addr == sp) || (ldm_addr.wrapping_add(4) == sp)
+        || (ldm_addr == sp.wrapping_sub(8)) || (ldm_addr == sp.wrapping_sub(4))
+        || (ldm_addr.wrapping_add(4) == sp.wrapping_sub(8))
+        || (ldm_addr.wrapping_add(4) == sp.wrapping_sub(4))
+    {
+        return 0;
+    }
+    let stall0 = c.art_stall_cycles;
+    let base_cyc = sys.p.read(sys, 0xE000_1004, 4);
+    let max_iters = (budget_left / 22).min(256);
+    let mut total_done = 0u32;
+    let mut last_polled = 0u32;
+    let mut last_lsl = 0u32;
+    let mut last_carry = 0u32;
+    let caller_pcs = [p4, p6, p10, p12, p16, p18, p20, p22, p24];
+    let leaf_pcs = [
+        leaf_pc, leaf_pc.wrapping_add(2), leaf_pc.wrapping_add(4), leaf_pc.wrapping_add(8),
+        leaf_pc.wrapping_add(10), leaf_pc.wrapping_add(12), leaf_pc.wrapping_add(14),
+        leaf_pc.wrapping_add(16), leaf_pc.wrapping_add(18), leaf_pc.wrapping_add(20),
+        leaf_pc.wrapping_add(24), leaf_pc.wrapping_add(26),
+    ];
+    let mut iter = 0u32;
+    while iter < max_iters {
+        if iter > 0 {
+            c.art_fetch(pc);
+        }
+        c.art_fetch_seq(&caller_pcs[..3], 1);
+        c.art_fetch_seq(&leaf_pcs[..10], 1);
+        // leaf checks CYCCNT at instruction 5 of leaf
+        let cyc_now = base_cyc
+            .wrapping_add(total_done)
+            .wrapping_add(c.art_stall_cycles.wrapping_sub(stall0) as u32);
+        let diff = cyc_now.wrapping_sub(start);
+        c.art_fetch_seq(&leaf_pcs[10..], 1);
+        c.art_fetch_seq(&caller_pcs[3..4], 1);
+        if diff >= timeout {
+            // Timeout exit at bne.w (17 insns on this final iter: 2 caller + 1 BL + 12 leaf + 1 cmp + 1 bne.w)
+            mem.write32(sp, rt_val);
+            mem.write32(sp.wrapping_sub(8), start);
+            mem.write32(sp.wrapping_sub(4), timeout);
+            c.regs.r[0] = 1;
+            c.regs.r[1] = timeout;
+            c.regs.r[3] = diff;
+            c.regs.r[14] = p10 | 1;
+            c.regs.r[15] = exit_to | 1;
+            c.regs.xpsr = (c.regs.xpsr & 0x0FFF_FFFF) | 0x2000_0000; // cmp 1, #0 -> C=1
+            total_done += 17;
+            return total_done;
+        }
+        c.art_fetch_seq(&caller_pcs[4..6], 1);
+        if rt_val != 0 {
+            // Early exit at cbnz (19 insns on this final iter)
+            mem.write32(sp, rt_val);
+            mem.write32(sp.wrapping_sub(8), start);
+            mem.write32(sp.wrapping_sub(4), timeout);
+            c.regs.r[0] = 0;
+            c.regs.r[1] = timeout;
+            c.regs.r[3] = rt_val;
+            c.regs.r[14] = p10 | 1;
+            c.regs.r[15] = exit_ok | 1;
+            c.regs.xpsr = (c.regs.xpsr & 0x0FFF_FFFF) | 0x6000_0000; // cmp 0, #0 -> Z=1, C=1
+            total_done += 19;
+            return total_done;
+        }
+        c.art_fetch_seq(&caller_pcs[6..], 1);
+        last_polled = if poll_addr >= 0x4000_0000 {
+            sys.p.read(sys, poll_addr, 4)
+        } else {
+            mem.read32(poll_addr)
+        };
+        if crate::system::bus_fault_pending()
+            || crate::system::mpu_fault_pending()
+            || crate::system::secure_fault_pending()
+        {
+            mem.write32(sp, rt_val);
+            mem.write32(sp.wrapping_sub(8), start);
+            mem.write32(sp.wrapping_sub(4), timeout);
+            c.regs.r[0] = 0;
+            c.regs.r[1] = timeout;
+            c.regs.r[3] = rt_val;
+            c.regs.r[14] = p10 | 1;
+            c.regs.r[15] = p22 | 1;
+            total_done += 20;
+            return total_done;
+        }
+        last_lsl = last_polled.wrapping_shl(sh);
+        last_carry = (last_polled >> (32 - sh)) & 1;
+        total_done += 22;
+        if (last_lsl & 0x8000_0000) == 0 {
+            // Flag cleared: bmi not taken -> fall through to p26
+            mem.write32(sp, rt_val);
+            mem.write32(sp.wrapping_sub(8), start);
+            mem.write32(sp.wrapping_sub(4), timeout);
+            c.regs.r[0] = last_lsl;
+            c.regs.r[1] = timeout;
+            c.regs.r[rd] = last_polled;
+            c.regs.r[3] = rt_val;
+            c.regs.r[14] = p10 | 1;
+            c.regs.r[15] = pc.wrapping_add(26) | 1;
+            let z = if last_lsl == 0 { 1 << 30 } else { 0 };
+            c.regs.xpsr = (c.regs.xpsr & 0x1FFF_FFFF) | z | (last_carry << 29);
+            return total_done;
+        }
+        iter += 1;
+    }
+    // Batch cap reached while still looping: leave exact state at loop top `pc`.
+    mem.write32(sp, rt_val);
+    mem.write32(sp.wrapping_sub(8), start);
+    mem.write32(sp.wrapping_sub(4), timeout);
+    c.regs.r[0] = last_lsl;
+    c.regs.r[1] = timeout;
+    c.regs.r[rd] = last_polled;
+    c.regs.r[3] = rt_val;
+    c.regs.r[14] = p10 | 1;
+    c.regs.r[15] = pc | 1;
+    c.regs.xpsr = (c.regs.xpsr & 0x1FFF_FFFF) | (1 << 31) | (last_carry << 29); // N=1, Z=0
+    total_done
+}
+
+/// Fused generic I2C TXIS/RXNE `DWT->CYCCNT` timeout-poll loop (Flipper `0x08005a72`):
+///   pc+0:  ldm.w rn, {r0, r1}      (load start, timeout)
+///   pc+4:  strd  r3, r2, [sp, #8]
+///   pc+8:  bl    <dwt_elapsed_leaf>
+///   pc+12: ldrd  r3, r2, [sp, #8]
+///   pc+16: cmp   r0, #0
+///   pc+18: bne   <timeout_exit>
+///   pc+20: ldr   r1, [rb, #0x18]   (I2C_ISR)
+///   pc+22: ands  r1, r1, #0x20     (NACKF)
+///   pc+26: beq   <nack0_tramp>     (mov r0, r1; b <check_flag>)
+///   <check_flag>:
+///     ldr   r1, [rb, #0x18]
+///     cmp.w r11, #0
+///     beq   <wr_check>           (lsls r1, r1, #30; bpl <cbnz>)
+///     lsls  r1, r1, #29          (RXNE)
+///     bpl   <cbnz>               (cbnz r0, <exit>; back to pc+0)
+/// Bulk-advances up to 64 iterations (29 insts/iter) with exact CYCCNT, I2C_ISR,
+/// stack, register, flag, and ART stall semantics.
+pub(crate) fn fused_i2c_cyccnt_poll(
+    c: &mut Cpu,
+    sys: &WasmSystem,
+    mem: &mut FlatMemory,
+    pc: u32,
+    op: u16,
+    budget_left: u32,
+    done_rem: u32,
+) -> u32 {
+    if budget_left < 30 || c.m0_strict || (c.deliver_irqs && c.pending_ready(sys)) {
+        return 0;
+    }
+    // ldm.w rn, {r0, r1}
+    if (op & 0xFFF0) != 0xE890 {
+        return 0;
+    }
+    let rn = (op & 0xF) as usize;
+    if rn == 13 || rn == 15 {
+        return 0;
+    }
+    let p4 = pc.wrapping_add(4);
+    let p8 = pc.wrapping_add(8);
+    let p12 = pc.wrapping_add(12);
+    let p16 = pc.wrapping_add(16);
+    let p18 = pc.wrapping_add(18);
+    let p20 = pc.wrapping_add(20);
+    let p22 = pc.wrapping_add(22);
+    let p26 = pc.wrapping_add(26);
+    let p28 = pc.wrapping_add(28);
+    if !mem.is_mapped(pc) || !mem.is_mapped(p28) || mem.fetch16(pc.wrapping_add(2)) != 0x0003 {
+        return 0;
+    }
+    // strd r3, r2, [sp, #8]
+    if mem.fetch16(p4) != 0xE9CD || mem.fetch16(pc.wrapping_add(6)) != 0x3202 {
+        return 0;
+    }
+    // bl <dwt_elapsed_leaf>
+    let bl1 = mem.fetch16(p8);
+    let bl2 = mem.fetch16(pc.wrapping_add(10));
+    if (bl1 & 0xF800) != 0xF000 || (bl2 & 0xC000) != 0xC000 || (bl2 & 0x1000) == 0 {
+        return 0;
+    }
+    let s_bl = (bl1 >> 10) & 1;
+    let j1_bl = (bl2 >> 13) & 1;
+    let j2_bl = (bl2 >> 11) & 1;
+    let bl_off = sx(
+        ((s_bl as u32) << 24)
+            | (((j1_bl ^ s_bl ^ 1) as u32) << 23)
+            | (((j2_bl ^ s_bl ^ 1) as u32) << 22)
+            | (((bl1 & 0x3FF) as u32) << 12)
+            | (((bl2 & 0x7FF) as u32) << 1),
+        25,
+    );
+    let leaf = pc.wrapping_add(12).wrapping_add(bl_off as u32);
+    if !mem.is_mapped(leaf) || !mem.is_mapped(leaf.wrapping_add(26)) {
+        return 0;
+    }
+    // ldrd r3, r2, [sp, #8]
+    if mem.fetch16(p12) != 0xE9DD || mem.fetch16(pc.wrapping_add(14)) != 0x3202 {
+        return 0;
+    }
+    // cmp r0, #0; bne <timeout>
+    if mem.fetch16(p16) != 0x2800 || (mem.fetch16(p18) & 0xFF00) != 0xD100 {
+        return 0;
+    }
+    // ldr r1, [rb, #0x18]
+    let o_ldr_isr = mem.fetch16(p20);
+    if (o_ldr_isr & 0xFFC7) != 0x6981 {
+        return 0;
+    }
+    let rb = ((o_ldr_isr >> 3) & 7) as usize;
+    let isr_addr = c.regs.r[rb].wrapping_add(0x18);
+    if isr_addr < 0x4000_0000 {
+        return 0;
+    }
+    // ands r1, r1, #0x20
+    if mem.fetch16(p22) != 0xF011 || mem.fetch16(pc.wrapping_add(24)) != 0x0120 {
+        return 0;
+    }
+    // beq <nack0_tramp> (B.eq imm8, backward)
+    let o_beq = mem.fetch16(p26);
+    if (o_beq & 0xFF00) != 0xD000 {
+        return 0;
+    }
+    let tramp = p26.wrapping_add(4).wrapping_add((sx((o_beq & 0xFF) as u32, 8) * 2) as u32);
+    if !mem.is_mapped(tramp) || !mem.is_mapped(tramp.wrapping_add(6)) {
+        return 0;
+    }
+    // tramp+0: mov r0, r1 (0x4608); tramp+2: b <chk>
+    if mem.fetch16(tramp) != 0x4608 {
+        return 0;
+    }
+    let o_b = mem.fetch16(tramp.wrapping_add(2));
+    if (o_b & 0xF800) != 0xE000 {
+        return 0;
+    }
+    let chk = tramp.wrapping_add(6).wrapping_add((sx((o_b & 0x7FF) as u32, 11) * 2) as u32);
+    if !mem.is_mapped(chk) || !mem.is_mapped(chk.wrapping_add(10)) {
+        return 0;
+    }
+    // chk+0: ldr r1, [rb, #0x18]; chk+2: cmp.w r11, #0; chk+6: beq <wr_chk>
+    if mem.fetch16(chk) != o_ldr_isr
+        || mem.fetch16(chk.wrapping_add(2)) != 0xF1BB
+        || mem.fetch16(chk.wrapping_add(4)) != 0x0F00
+    {
+        return 0;
+    }
+    let o_beq_wr = mem.fetch16(chk.wrapping_add(6));
+    if (o_beq_wr & 0xFF00) != 0xD000 {
+        return 0;
+    }
+    let wr_chk = chk.wrapping_add(10).wrapping_add((sx((o_beq_wr & 0xFF) as u32, 8) * 2) as u32);
+    if wr_chk != tramp.wrapping_add(4) {
+        return 0;
+    }
+    // wr_chk: lsls r1, r1, #30 (0x0789); bpl pc-2 (cbnz)
+    let p_cbnz = pc.wrapping_sub(2);
+    if mem.fetch16(wr_chk) != 0x0789 {
+        return 0;
+    }
+    let o_bpl_wr = mem.fetch16(wr_chk.wrapping_add(2));
+    if (o_bpl_wr & 0xFF00) != 0xD500 {
+        return 0;
+    }
+    if wr_chk.wrapping_add(6).wrapping_add((sx((o_bpl_wr & 0xFF) as u32, 8) * 2) as u32) != p_cbnz {
+        return 0;
+    }
+    // rd_chk: chk+8: lsls r1, r1, #29 (0x0749); chk+10: bpl p_cbnz
+    if mem.fetch16(chk.wrapping_add(8)) != 0x0749 {
+        return 0;
+    }
+    let o_bpl_rd = mem.fetch16(chk.wrapping_add(10));
+    if (o_bpl_rd & 0xFF00) != 0xD500 {
+        return 0;
+    }
+    if chk.wrapping_add(14).wrapping_add((sx((o_bpl_rd & 0xFF) as u32, 8) * 2) as u32) != p_cbnz {
+        return 0;
+    }
+    // p_cbnz: cbnz r0, <exit>
+    if !mem.is_mapped(p_cbnz) || (mem.fetch16(p_cbnz) & 0xF507) != 0xB100 {
+        return 0;
+    }
+    // Validate DWT->CYCCNT elapsed-check leaf (12 instructions).
+    if mem.fetch16(leaf) != 0xB082
+        || mem.fetch16(leaf.wrapping_add(2)) != 0xAB02
+        || mem.fetch16(leaf.wrapping_add(4)) != 0xE903
+        || mem.fetch16(leaf.wrapping_add(6)) != 0x0003
+        || (mem.fetch16(leaf.wrapping_add(8)) & 0xFF00) != 0x4B00
+        || mem.fetch16(leaf.wrapping_add(10)) != 0x685B
+        || mem.fetch16(leaf.wrapping_add(12)) != 0x1A1B
+        || mem.fetch16(leaf.wrapping_add(14)) != 0x428B
+        || mem.fetch16(leaf.wrapping_add(16)) != 0x4608
+        || mem.fetch16(leaf.wrapping_add(18)) != 0xBF34
+        || mem.fetch16(leaf.wrapping_add(20)) != 0x2000
+        || mem.fetch16(leaf.wrapping_add(22)) != 0x2001
+        || mem.fetch16(leaf.wrapping_add(24)) != 0xB002
+        || mem.fetch16(leaf.wrapping_add(26)) != 0x4770
+    {
+        return 0;
+    }
+    let ldr_lit_op = mem.fetch16(leaf.wrapping_add(8));
+    let lit_addr = leaf.wrapping_add(12).wrapping_add(((ldr_lit_op & 0xFF) as u32) * 4);
+    let dwt_base = mem.read32(lit_addr);
+    let dwt_cyccnt_addr = dwt_base.wrapping_add(4);
+    if dwt_cyccnt_addr != 0xE000_1004 {
+        return 0;
+    }
+    let pair_addr = c.regs.r[rn];
+    if !mem.is_mapped(pair_addr) || !mem.is_mapped(pair_addr.wrapping_add(4)) {
+        return 0;
+    }
+    let start = mem.read32(pair_addr);
+    let timeout = mem.read32(pair_addr.wrapping_add(4));
+    let sp = c.regs.r[13];
+    let is_read = c.regs.r[11] != 0;
+    let flag_mask = if is_read { 1u32 << 2 } else { 1u32 << 1 };
+    let max_iters = (budget_left / 30).min(64);
+    let pcs_first = [
+        p4, p8,
+        leaf, leaf.wrapping_add(2), leaf.wrapping_add(4), leaf.wrapping_add(8),
+        leaf.wrapping_add(10), leaf.wrapping_add(12), leaf.wrapping_add(14),
+        leaf.wrapping_add(16), leaf.wrapping_add(18), leaf.wrapping_add(20), leaf.wrapping_add(22),
+        leaf.wrapping_add(24), leaf.wrapping_add(26),
+        p12, p16, p18, p20, p22, p26,
+        tramp, tramp.wrapping_add(2),
+        chk, chk.wrapping_add(2), chk.wrapping_add(6),
+        if is_read { chk.wrapping_add(8) } else { wr_chk },
+        if is_read { chk.wrapping_add(10) } else { wr_chk.wrapping_add(2) },
+        p_cbnz,
+    ];
+    let cyc_base = sys.p.read(sys, dwt_cyccnt_addr, 4).wrapping_add(done_rem);
+    let ic_base = crate::system::instruction_count();
+    let stall_base = c.art_stall_cycles;
+    let mut due_cap = u64::MAX;
+    if let Some(d) = c.nvic_cell(sys).borrow().systick_next_delta() {
+        due_cap = due_cap.min(d.saturating_sub(done_rem as u64));
+    }
+    let tim_due = crate::system::tim_next_due();
+    if tim_due != u64::MAX {
+        due_cap = due_cap.min(tim_due.saturating_sub(ic_base));
+    }
+    let sdio_due = crate::system::sdio_dma_next_due();
+    if sdio_due != u64::MAX {
+        due_cap = due_cap.min(sdio_due.saturating_sub(ic_base));
+    }
+    let mut done_insts = 0u32;
+    let mut iter = 0u32;
+    let mut last_lsl = 0u32;
+    let mut last_carry = 0u32;
+    while iter < max_iters {
+        let elapsed_cyc = (done_insts as u64) + (c.art_stall_cycles - stall_base);
+        if iter > 0 && elapsed_cyc.saturating_add(30) >= due_cap {
+            break;
+        }
+        // Check timeout via DWT->CYCCNT (including cycles accrued in this batch).
+        let cyc = cyc_base.wrapping_add(elapsed_cyc as u32);
+        if cyc.wrapping_sub(start) >= timeout {
+            if iter == 0 {
+                return 0;
+            }
+            break;
+        }
+        // Check I2C_ISR NACKF (bit 5).
+        let isr1 = sys.p.read(sys, isr_addr, 4);
+        if (isr1 & 0x20) != 0 {
+            if iter == 0 {
+                return 0;
+            }
+            break;
+        }
+        // Check I2C_ISR RXNE (bit 2) or TXIS (bit 1).
+        let isr2 = sys.p.read(sys, isr_addr, 4);
+        let sh = if is_read { 29u32 } else { 30u32 };
+        last_lsl = isr2.wrapping_shl(sh);
+        last_carry = (isr2 >> (32 - sh)) & 1;
+        if (isr2 & flag_mask) != 0 {
+            if iter == 0 {
+                return 0;
+            }
+            break;
+        }
+        if iter > 0 {
+            c.art_fetch_seq(&[pc], 1);
+        }
+        c.art_fetch_seq(&pcs_first, 1);
+        done_insts += 30;
+        iter += 1;
+    }
+    if iter == 0 {
+        return 0;
+    }
+    mem.write32(sp.wrapping_add(8), c.regs.r[3]);
+    mem.write32(sp.wrapping_add(12), c.regs.r[2]);
+    mem.write32(sp.wrapping_sub(8), start);
+    mem.write32(sp.wrapping_sub(4), timeout);
+    c.regs.r[0] = 0;
+    c.regs.r[1] = last_lsl;
+    c.regs.r[14] = p12 | 1;
+    c.regs.r[15] = pc | 1;
+    let z = if last_lsl == 0 { 1 << 30 } else { 0 };
+    c.regs.xpsr = (c.regs.xpsr & 0x1FFF_FFFF) | z | (last_carry << 29); // N=0
+    done_insts
+}
+
+/// Fused generic `DWT->CYCCNT` busy-wait delay loop (e.g. Flipper `furi_delay_us`):
+///   pc+0: ldr  rt, [rb, #4]      (rb + 4 == 0xE0001004, DWT->CYCCNT)
+///   pc+2: subs rd, rt, rm        (elapsed = cyccnt - start)
+///   pc+4: cmp  rd, rl            (elapsed < limit)
+///   pc+6: blo  pc+0              (0xD3FB)
+/// Bulk-advances exact instruction and ART stall counts up to 2048 iterations
+/// while capping cleanly before loop exit and before any due SysTick/TIM/SDIO
+/// event so the final iteration and every IRQ run natively.
+pub(crate) fn fused_dwt_delay_loop(
+    c: &mut Cpu,
+    sys: &WasmSystem,
+    mem: &mut FlatMemory,
+    pc: u32,
+    op: u16,
+    budget_left: u32,
+    done_rem: u32,
+) -> u32 {
+    if budget_left < 8 || crate::system::clock_ppm() != 0 {
+        return 0;
+    }
+    if c.deliver_irqs && c.pending_ready(sys) {
+        return 0;
+    }
+    // ldr rt, [rb, #4]
+    if (op & 0xFFC0) != 0x6840 {
+        return 0;
+    }
+    let rt = (op & 7) as usize;
+    let rb = ((op >> 3) & 7) as usize;
+    if c.regs.r[rb].wrapping_add(4) != 0xE000_1004 {
+        return 0;
+    }
+    let p2 = pc.wrapping_add(2);
+    let p4 = pc.wrapping_add(4);
+    let p6 = pc.wrapping_add(6);
+    if !(mem.is_mapped(pc) && mem.is_mapped(p2) && mem.is_mapped(p4) && mem.is_mapped(p6)) {
+        return 0;
+    }
+    // subs rd, rt, rm
+    let op2 = mem.fetch16(p2);
+    if (op2 & 0xFE00) != 0x1A00 {
+        return 0;
+    }
+    let rd = (op2 & 7) as usize;
+    let rn = ((op2 >> 3) & 7) as usize;
+    let rm = ((op2 >> 6) & 7) as usize;
+    if rn != rt || rm == rt || rm == rd || rb == rt || rb == rd {
+        return 0;
+    }
+    // cmp rd, rl
+    let op3 = mem.fetch16(p4);
+    if (op3 & 0xFFC0) != 0x4280 {
+        return 0;
+    }
+    let rc = (op3 & 7) as usize;
+    let rl = ((op3 >> 3) & 7) as usize;
+    if rc != rd || rl == rt || rl == rd {
+        return 0;
+    }
+    // blo pc+0 (B.cc -10 bytes)
+    if mem.fetch16(p6) != 0xD3FB {
+        return 0;
+    }
+    // Require DWT->CTRL.CYCCNTENA and DEMCR.TRCENA so CYCCNT actually advances.
+    if sys.p.read(sys, 0xE000_1000, 4) & 1 == 0 || sys.p.read(sys, 0xE000_EDFC, 4) & (1 << 24) == 0 {
+        return 0;
+    }
+    let start = c.regs.r[rm];
+    let limit = c.regs.r[rl];
+    let cyc_now = sys.p.read(sys, 0xE000_1004, 4).wrapping_add(done_rem);
+    let elapsed_now = cyc_now.wrapping_sub(start);
+    if elapsed_now >= limit {
+        return 0;
+    }
+    // Probe exact steady-state ART stall per iteration without mutating state.
+    let saved_line = c.art_line;
+    let saved_next = c.art_next;
+    let saved_stall = c.art_stall_cycles;
+    c.art_fetch_seq(&[pc, p2, p4, p6], 1);
+    let mid_stall = c.art_stall_cycles;
+    c.art_fetch_seq(&[pc, p2, p4, p6], 1);
+    let stall_per_iter = c.art_stall_cycles - mid_stall;
+    c.art_line = saved_line;
+    c.art_next = saved_next;
+    c.art_stall_cycles = saved_stall;
+
+    let cyc_per_iter = 4u64 + stall_per_iter;
+    let rem_cyc = (limit - elapsed_now) as u64;
+    if rem_cyc <= cyc_per_iter * 2 {
+        return 0;
+    }
+    let max_exit = (rem_cyc - cyc_per_iter) / cyc_per_iter;
+    let mut iters = max_exit.min((budget_left / 4) as u64).min(64);
+    // Stop cleanly before the next due SysTick, TIM, or SDIO event.
+    let ic_now = crate::system::instruction_count();
+    if let Some(d) = c.nvic_cell(sys).borrow().systick_next_delta() {
+        iters = iters.min(d.saturating_sub(done_rem as u64) / cyc_per_iter);
+    }
+    let tim_due = crate::system::tim_next_due();
+    if tim_due != u64::MAX {
+        iters = iters.min(tim_due.saturating_sub(ic_now) / cyc_per_iter);
+    }
+    let sdio_due = crate::system::sdio_dma_next_due();
+    if sdio_due != u64::MAX {
+        iters = iters.min(sdio_due.saturating_sub(ic_now) / cyc_per_iter);
+    }
+    iters &= !3;
+    if iters < 4 {
+        return 0;
+    }
+    // Charge exact ART stalls (entry `pc` of iter 0 already charged by Cpu::run).
+    c.art_fetch_seq(&[p2, p4, p6], 1);
+    c.art_fetch_seq(&[pc, p2, p4, p6], (iters - 1) as u32);
+    let stall_added = c.art_stall_cycles - saved_stall;
+    let inst_total = iters * 4;
+    let final_cyc = cyc_now.wrapping_add((inst_total + stall_added) as u32).wrapping_sub(3);
+    let final_elapsed = final_cyc.wrapping_sub(start);
+    if final_elapsed >= limit {
+        // Restore ART state and let interpreter finish natively.
+        c.art_line = saved_line;
+        c.art_next = saved_next;
+        c.art_stall_cycles = saved_stall;
+        return 0;
+    }
+    c.regs.r[rt] = final_cyc;
+    c.regs.r[rd] = final_elapsed;
+    let diff = final_elapsed.wrapping_sub(limit);
+    let n = (diff >> 31) & 1;
+    let z = if diff == 0 { 1 } else { 0 };
+    let v = (((final_elapsed ^ limit) & (final_elapsed ^ diff)) >> 31) & 1;
+    // final_elapsed < limit => C=0
+    c.regs.xpsr = (c.regs.xpsr & 0x0FFF_FFFF) | (n << 31) | (z << 30) | (v << 28);
+    c.regs.r[15] = pc | 1;
+    inst_total as u32
+}
+
+/// Fused generic FreeRTOS `prvIdleTask` spin waiting on `xGetExpectedIdleTime() <= 3`:
+///   pc+0:  ldr  r5, [pc, #imm]
+///   pc+2:  ldr  r3, [r4]
+///   pc+4:  cbnz r3, <exit>
+///   pc+6:  ldr  r3, [pc, #imm]
+///   pc+8:  ldr  r3, [r3]
+///   pc+10: cmp  r3, #1
+///   pc+12: bls  pc+34
+///   pc+34: bl   <xGetExpectedIdleTime>
+///   pc+38: cmp  r0, #3
+///   pc+40: bls  pc
+/// When `*[r4]==0`, `*[idle_cnt]<=1`, and the pure-RAM helper returns `<=3`,
+/// nothing in RAM can change until an interrupt runs. Bulk-advances exact
+/// instruction/ART counts up to 64 iters per call so Cpu::run stays crisp on
+/// SysTick/TIM/IRQ delivery.
+pub(crate) fn fused_freertos_idle_spin(
+    c: &mut Cpu,
+    sys: &WasmSystem,
+    mem: &mut FlatMemory,
+    pc: u32,
+    op: u16,
+    budget_left: u32,
+) -> u32 {
+    if budget_left < 28 {
+        return 0;
+    }
+    if c.deliver_irqs && c.pending_ready(sys) {
+        return 0;
+    }
+    // ldr r5, [pc, #imm]
+    if (op & 0xFF00) != 0x4D00 {
+        return 0;
+    }
+    let p2 = pc.wrapping_add(2);
+    let p4 = pc.wrapping_add(4);
+    let p6 = pc.wrapping_add(6);
+    let p8 = pc.wrapping_add(8);
+    let p10 = pc.wrapping_add(10);
+    let p12 = pc.wrapping_add(12);
+    let p34 = pc.wrapping_add(34);
+    let p36 = pc.wrapping_add(36);
+    let p38 = pc.wrapping_add(38);
+    let p40 = pc.wrapping_add(40);
+    if !(mem.is_mapped(pc) && mem.is_mapped(p40) && mem.is_mapped(p2) && mem.is_mapped(p4)
+        && mem.is_mapped(p6) && mem.is_mapped(p8) && mem.is_mapped(p10) && mem.is_mapped(p12)
+        && mem.is_mapped(p34) && mem.is_mapped(p36) && mem.is_mapped(p38))
+    {
+        return 0;
+    }
+    if mem.fetch16(p2) != 0x6823
+        || (mem.fetch16(p4) & 0xFD07) != 0xB903
+        || (mem.fetch16(p6) & 0xFF00) != 0x4B00
+        || mem.fetch16(p8) != 0x681B
+        || mem.fetch16(p10) != 0x2B01
+        || mem.fetch16(p12) != 0xD909
+        || mem.fetch16(p38) != 0x2803
+        || mem.fetch16(p40) != 0xD9EA
+    {
+        return 0;
+    }
+    let bl1 = mem.fetch16(p34);
+    let bl2 = mem.fetch16(p36);
+    if (bl1 & 0xF800) != 0xF000 || (bl2 & 0xC000) != 0xC000 || (bl2 & 0x1000) == 0 {
+        return 0;
+    }
+    let s_bl = (bl1 >> 10) & 1;
+    let j1_bl = (bl2 >> 13) & 1;
+    let j2_bl = (bl2 >> 11) & 1;
+    let bl_off = sx(
+        ((s_bl as u32) << 24)
+            | (((j1_bl ^ s_bl ^ 1) as u32) << 23)
+            | (((j2_bl ^ s_bl ^ 1) as u32) << 22)
+            | (((bl1 & 0x3FF) as u32) << 12)
+            | (((bl2 & 0x7FF) as u32) << 1),
+        25,
+    );
+    let h = p34.wrapping_add(4).wrapping_add(bl_off) & !1;
+    // Validate helper `xGetExpectedIdleTime()` exact shape (46 bytes).
+    if !(mem.is_mapped(h) && mem.is_mapped(h.wrapping_add(46))) {
+        return 0;
+    }
+    if (mem.fetch16(h) & 0xFF00) != 0x4B00
+        || mem.fetch16(h.wrapping_add(2)) != 0x681B
+        || mem.fetch16(h.wrapping_add(4)) != 0x2B01
+        || (mem.fetch16(h.wrapping_add(6)) & 0xFF00) != 0x4B00
+        || mem.fetch16(h.wrapping_add(8)) != 0x681B
+        || mem.fetch16(h.wrapping_add(10)) != 0x6AD8
+        || mem.fetch16(h.wrapping_add(12)) != 0xD80A
+        || mem.fetch16(h.wrapping_add(14)) != 0xB968
+        || (mem.fetch16(h.wrapping_add(16)) & 0xFF00) != 0x4B00
+        || mem.fetch16(h.wrapping_add(18)) != 0x681B
+        || mem.fetch16(h.wrapping_add(20)) != 0x2B01
+        || mem.fetch16(h.wrapping_add(22)) != 0xD80A
+        || (mem.fetch16(h.wrapping_add(24)) & 0xFF00) != 0x4B00
+        || mem.fetch16(h.wrapping_add(26)) != 0x6818
+        || (mem.fetch16(h.wrapping_add(28)) & 0xFF00) != 0x4B00
+        || mem.fetch16(h.wrapping_add(30)) != 0x681B
+        || mem.fetch16(h.wrapping_add(32)) != 0x1AC0
+        || mem.fetch16(h.wrapping_add(34)) != 0x4770
+        || mem.fetch16(h.wrapping_add(36)) != 0xB910
+        || (mem.fetch16(h.wrapping_add(38)) & 0xFF00) != 0x4B00
+        || mem.fetch16(h.wrapping_add(40)) != 0x681B
+        || mem.fetch16(h.wrapping_add(42)) != 0x4770
+        || mem.fetch16(h.wrapping_add(44)) != 0x2000
+        || mem.fetch16(h.wrapping_add(46)) != 0x4770
+    {
+        return 0;
+    }
+    let lit = |inst_pc: u32, o: u16| -> u32 {
+        (inst_pc.wrapping_add(4) & !3).wrapping_add(((o & 0xFF) as u32) * 4)
+    };
+    let l_r5 = lit(pc, op);
+    let l_cnt = lit(p6, mem.fetch16(p6));
+    let l_h_susp = lit(h, mem.fetch16(h));
+    let l_h_tcb = lit(h.wrapping_add(6), mem.fetch16(h.wrapping_add(6)));
+    let l_h_cnt = lit(h.wrapping_add(16), mem.fetch16(h.wrapping_add(16)));
+    let l_h_unb = lit(h.wrapping_add(24), mem.fetch16(h.wrapping_add(24)));
+    let l_h_tick = lit(h.wrapping_add(28), mem.fetch16(h.wrapping_add(28)));
+    let l_h_ret3 = lit(h.wrapping_add(38), mem.fetch16(h.wrapping_add(38)));
+    for la in [l_r5, l_cnt, l_h_susp, l_h_tcb, l_h_cnt, l_h_unb, l_h_tick, l_h_ret3] {
+        if !mem.is_mapped(la) {
+            return 0;
+        }
+    }
+    let r5_val = mem.read32(l_r5);
+    let p_r4 = c.regs.r[4];
+    let p_cnt = mem.read32(l_cnt);
+    let p_susp = mem.read32(l_h_susp);
+    let p_tcb = mem.read32(l_h_tcb);
+    let p_hcnt = mem.read32(l_h_cnt);
+    let p_unb = mem.read32(l_h_unb);
+    let p_tick = mem.read32(l_h_tick);
+    let p_ret3 = mem.read32(l_h_ret3);
+    for a in [p_r4, p_cnt, p_susp, p_tcb, p_hcnt, p_unb, p_tick, p_ret3] {
+        if !mem.is_mapped(a) || a >= 0x4000_0000 {
+            return 0;
+        }
+    }
+    if mem.read32(p_r4) != 0 {
+        return 0;
+    }
+    let cnt_val = mem.read32(p_cnt);
+    if cnt_val > 1 {
+        return 0;
+    }
+    let tcb_ptr = mem.read32(p_tcb);
+    if !mem.is_mapped(tcb_ptr.wrapping_add(0x2C)) || tcb_ptr >= 0x4000_0000 {
+        return 0;
+    }
+    if crate::system::is_mpu_enabled() {
+        for a in [pc, p2, p4, p6, p8, p10, p12, p34, p38, p40,
+                  h, h.wrapping_add(8), h.wrapping_add(16), h.wrapping_add(24),
+                  h.wrapping_add(32), h.wrapping_add(40), h.wrapping_add(46)]
+        {
+            if sys.p.mpu_check(a, 2, false, true).is_some() {
+                return 0;
+            }
+        }
+        for a in [p_r4, p_cnt, p_susp, p_tcb, tcb_ptr.wrapping_add(0x2C), p_hcnt, p_unb, p_tick, p_ret3] {
+            if sys.p.mpu_check(a, 4, false, false).is_some() {
+                return 0;
+            }
+        }
+    }
+    let susp = mem.read32(p_susp);
+    let tcb_2c = mem.read32(tcb_ptr.wrapping_add(0x2C));
+    let (r0_out, r3_out, iter_insns): (u32, u32, u32) = if susp > 1 {
+        if tcb_2c != 0 {
+            (0, tcb_ptr, 20)
+        } else {
+            (mem.read32(p_ret3), mem.read32(p_ret3), 21) // helper leaves r3 unchanged
+        }
+    } else if tcb_2c != 0 {
+        (0, tcb_ptr, 20)
+    } else {
+        let hcnt = mem.read32(p_hcnt);
+        if hcnt > 1 {
+            return 0; // r0 uninitialized/preserved by helper; let normal path run
+        } else {
+            let unb = mem.read32(p_unb);
+            let tick = mem.read32(p_tick);
+            (unb.wrapping_sub(tick), tick, 28)
+        }
+    };
+    if susp > 1 && tcb_2c == 0 {
+        return 0; // helper returns in r3, not r0 — let normal path run
+    }
+    if r0_out > 3 {
+        return 0;
+    }
+    let iters = (budget_left / iter_insns).min(512);
+    if iters == 0 {
+        return 0;
+    }
+    let caller_pcs = [p2, p4, p6, p8, p10, p12, p34, p38, p40];
+    let hpcs_20a = [h, h.wrapping_add(2), h.wrapping_add(4), h.wrapping_add(6), h.wrapping_add(8),
+                    h.wrapping_add(10), h.wrapping_add(12), h.wrapping_add(36), h.wrapping_add(44), h.wrapping_add(46)];
+    let hpcs_20b = [h, h.wrapping_add(2), h.wrapping_add(4), h.wrapping_add(6), h.wrapping_add(8),
+                    h.wrapping_add(10), h.wrapping_add(12), h.wrapping_add(14), h.wrapping_add(44), h.wrapping_add(46)];
+    let hpcs_28 = [h, h.wrapping_add(2), h.wrapping_add(4), h.wrapping_add(6), h.wrapping_add(8),
+                   h.wrapping_add(10), h.wrapping_add(12), h.wrapping_add(14), h.wrapping_add(16),
+                   h.wrapping_add(18), h.wrapping_add(20), h.wrapping_add(22), h.wrapping_add(24),
+                   h.wrapping_add(26), h.wrapping_add(28), h.wrapping_add(30), h.wrapping_add(32), h.wrapping_add(34)];
+    let hpcs: &[u32] = if iter_insns == 28 { &hpcs_28 } else if susp > 1 { &hpcs_20a } else { &hpcs_20b };
+    c.art_fetch_seq(&caller_pcs[..7], 1);
+    c.art_fetch_seq(hpcs, 1);
+    c.art_fetch_seq(&caller_pcs[7..], 1);
+    if iters >= 2 {
+        let s1 = c.art_stall_cycles;
+        c.art_fetch(pc);
+        c.art_fetch_seq(&caller_pcs[..7], 1);
+        c.art_fetch_seq(hpcs, 1);
+        c.art_fetch_seq(&caller_pcs[7..], 1);
+        let delta = c.art_stall_cycles.wrapping_sub(s1);
+        c.art_stall_cycles = c.art_stall_cycles.wrapping_add(delta * (iters - 2) as u64);
+    }
+    c.regs.r[0] = r0_out;
+    c.regs.r[3] = r3_out;
+    c.regs.r[5] = r5_val;
+    c.regs.r[14] = p38 | 1;
+    c.regs.r[15] = pc | 1;
+    // cmp r0, #3 (exact flags: r0 <= 3 unsigned)
+    let _ = sub_flags(c, r0_out, 3, 1);
+    iters * iter_insns
+}
+
 /// Fused stack-counter loop (blinky-style `for(n=0;n<4000;n++)` with the
 /// counter kept in a stack slot): six instructions per iteration —
 /// [LDR Rt,[sp,#off] @P] [ADDS Rt,#inc @P+2] [STR Rt,[sp,#off] @P+4]

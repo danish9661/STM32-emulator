@@ -118,7 +118,7 @@
 <div id="screenWrap">
   <div id="device">
     <div id="deviceName"><span>FLIPPER <span class="orange">ZERO</span></span><span id="clockLed" title="guest running clock"><span class="dot" id="runDot"></span></span></div>
-    <div id="deviceSub">official firmware 1.5.1 (CM4) · STM32WB55RG @ 64 MHz · ST756x LCD 128×64 · peers: BQ27220 gauge · BQ25896 charger · CC1101 Sub-GHz</div>
+    <div id="deviceSub">official firmware 1.5.1 (CM4) · STM32WB55RG @ 64 MHz · ST756x LCD 128×64 · peers: BQ27220 gauge · BQ25896 charger · CC1101 Sub-GHz · microSD FAT16</div>
     <div id="lcdBezel">
       <!-- Backing store is the native LCD size (128x64); CSS scales it up. -->
       <canvas id="screen" width="128" height="64"></canvas>
@@ -157,7 +157,7 @@
 
 <div id="guide">
   <span><b>D-pad</b>: arrow keys or on-screen · <b>OK</b>: Enter · <b>Back</b>: Backspace / Esc</span>
-  <span>Buttons are wired to the real guest GPIOs (active-low, pull-up idle)</span>
+  <span>Buttons are wired to the real guest GPIOs (D-pad/Back active-low, OK/PH3 active-high)</span>
   <span>Speaker beeps start after the first press (browser audio unlock)</span>
 </div>
 <pre id="uart"></pre>

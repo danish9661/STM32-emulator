@@ -724,8 +724,19 @@ export async function createEmulator(opts) {
     if (ext_devices.tft) {
         spi_tap(ext_devices.tft.spi || 'SPI2', ext_devices.tft.cs || null, ext_devices.tft.dc || null);
     }
+    let st756xSdTapIdx = -1;
     if (ext_devices.st756x) {
         spi_tap(ext_devices.st756x.spi || 'SPI2', ext_devices.st756x.cs || null, ext_devices.st756x.dc || null);
+        // When an SPI SD card shares the same bus (e.g. Flipper Zero SPI2:
+        // LCD PC3 + microSD PC12), tap the SD CS line so processSt756x drops
+        // every byte transferred while SD CS is asserted — even if the LCD CS
+        // is left in AF/hardware-NSS mode.
+        const lcdSpi = ext_devices.st756x.spi || 'SPI2';
+        const sharedSd = (ext_devices.spi_sd || []).find((c) => (c.peripheral || 'SPI2') === lcdSpi && c.cs);
+        if (sharedSd) {
+            st756xSdTapIdx = 1;
+            spi_tap(lcdSpi, sharedSd.cs, null);
+        }
     }
     // Custom SPI/I2C devices (site/components.js-style embedder devices):
     // { peripheral, cs?, dc?, handler(events, push) } / { peripheral, address, handler }.
@@ -918,7 +929,7 @@ export async function createEmulator(opts) {
     };
 
     const st756x = ext_devices.st756x ? {
-        w: 128, h: 64, col: 0, page: 0,
+        w: 128, h: 64, col: 0, page: 0, sdCs: false,
         fb: new Uint8Array(128 * 8), frame: 0, bytes: 0,
     } : null;
     const st756xSpi = ext_devices.st756x ? (ext_devices.st756x.spi || 'SPI2') : null;
@@ -926,12 +937,18 @@ export async function createEmulator(opts) {
     // from the guest's SPI2 traffic): DC=0 command bytes (0xB0+page sets the
     // page, 0x10/0x00 set column hi/lo nibbles), DC=1 data bytes land at
     // fb[page*128+col] (one vertical 8-pixel column per byte, bit0 = top).
-    // No CS framing needed: every DC=0 byte starts a fresh command, which
-    // also survives guests that leave the CS pin in AF (hardware NSS) mode.
+    // When a shared-bus SD card tap is attached, drop bytes while SD CS is
+    // asserted; otherwise remain framing-free for AF/hardware-NSS LCD CS.
     const processSt756x = (events) => {
         if (!st756x) return;
         for (const ev of events) {
-            if (ev & 0x80000000) continue;              // CS edges: framing-free protocol
+            if (ev & 0x80000000) {
+                if (st756xSdTapIdx >= 0 && ((ev >>> 24) & 0x1F) === st756xSdTapIdx) {
+                    st756x.sdCs = !!(ev & 0x40000000);
+                }
+                continue;
+            }
+            if (st756x.sdCs) continue;
             const dc = (ev >> 29) & 1;
             const b = ev & 0xFF;
             if (!dc) {                                  // command byte
@@ -2388,7 +2405,9 @@ export async function createEmulator(opts) {
         // Functional caches (opt-in): translated blocks bypass them
         // (host-memory direct), so TB stays off while caches are on.
         if (caches && typeof cpu.set_caches_enabled === 'function') cpu.set_caches_enabled(true);
-        const tbCache = new Map(); // pc -> { bytes, meta, module, instance }
+        const tbByMk = new Map(); // mk -> { c: tbCache, f: tbFast, s: segs } (bounded LRU)
+        const TB_MK_MAX = 32;
+        let tbCache = new Map(); // pc -> { bytes, meta, module, instance }
         let tbHits = 0, tbFallbacks = 0;
         let tbTranslated = 0, tbKind3 = 0, tbMissRetry = 0;
         // Direct-mode miss resume pc: the translated run stopped ON an
@@ -2590,12 +2609,41 @@ export async function createEmulator(opts) {
             let v;
             try { v = cpu.layout_version() >>> 0; } catch { return null; }
             // Mode-1 (guard) segment sets depend on the MPU deny hash:
-            // any change (reprogramming, privilege flip) rebuilds the
-            // segments and drops every cached entry built under the
-            // old deny set. Mode 0 keys on layout alone (unchanged).
+            // keep a bounded per-mk cache of { tbCache, tbFast, segs }
+            // so FreeRTOS MPU context switches swap in O(1) instead of
+            // thrashing every translated module across task switches.
+            // A layout_version change invalidates baked offsets globally.
+            // Mode 0 keys on layout alone (mk === 0, unchanged).
             const mk = (tbModeVal & 3) === 1 ? tbModeVal : 0;
             if (tbSegsDirectCache && tbLayout === v && tbSegsModeKey === mk) return tbSegsDirectCache;
-            if (tbLayout !== -1 || tbSegsModeKey !== mk) { tbCache.clear(); tbFast.clear(); } // baked offsets just died
+            if (tbLayout !== -1 && tbLayout !== v) {
+                tbByMk.clear();
+                tbCache = new Map();
+                tbFast = new Map();
+                tbSegsDirectCache = null;
+            } else if (tbSegsModeKey !== mk) {
+                if (tbSegsDirectCache) {
+                    tbByMk.delete(tbSegsModeKey);
+                    tbByMk.set(tbSegsModeKey, { c: tbCache, f: tbFast, s: tbSegsDirectCache });
+                    while (tbByMk.size > TB_MK_MAX) {
+                        tbByMk.delete(tbByMk.keys().next().value);
+                    }
+                }
+                const prev = tbByMk.get(mk);
+                if (prev) {
+                    tbByMk.delete(mk);
+                    tbByMk.set(mk, prev);
+                    tbCache = prev.c;
+                    tbFast = prev.f;
+                    tbSegsDirectCache = prev.s;
+                    tbLayout = v;
+                    tbSegsModeKey = mk;
+                    return tbSegsDirectCache;
+                }
+                tbCache = new Map();
+                tbFast = new Map();
+                tbSegsDirectCache = null;
+            }
             tbLayout = v;
             tbSegsModeKey = mk;
             let t;
@@ -2669,7 +2717,7 @@ export async function createEmulator(opts) {
         // — the compare is still the code-identity check (a changed byte
         // drops the fast entry and the slow path rebuilds), and the
         // decline gates (declined / tbShort) still run per submit.
-        const tbFast = new Map(); // pc -> { e, base, meta, bytes, off }
+        let tbFast = new Map(); // pc -> { e, base, meta, bytes, off }
         let tbView = null;
         const tbMemView = () => {
             if (!tbMem) return null;
@@ -3152,9 +3200,21 @@ export async function createEmulator(opts) {
                     // recursion past one level):
                     if (follow) {
                         // (a) pc IS the back-edge latch (boundary landed on
-                        // the branch after a wrap): resubmit at the top.
+                        // the branch after a wrap): execute the latch branch
+                        // natively (exact count, ART fetch, cycle clock, and
+                        // IRQ delivery) before resubmitting at the top.
                         const top = tbFindTop(pc >>> 0);
-                        if (top) { if (tbD) tbD.assistTop++; return tbTryLoop(top, budget, false); }
+                        if (top) {
+                            if (tbD) tbD.assistTop++;
+                            const c1 = cpu.step(1);
+                            if (c1 < 1) return 0;
+                            if (deliverIrqs && cpu.pending_exception_ready()) return c1;
+                            const npc = (cpu.get_pc() & 0xFFFFFFFE) >>> 0;
+                            if (npc === (top >>> 0) && budget > c1) {
+                                return c1 + tbTryLoop(npc, budget - c1, false);
+                            }
+                            return c1;
+                        }
                         // (b) pc is MID-BODY (top behind, latch ahead):
                         // translate at the top with entry=pc (partial first
                         // pass, exact — no re-execution, no native stepping).
@@ -4189,6 +4249,7 @@ export async function createEmulator(opts) {
                         if (has_pending_interrupt()) break;
                     }
                     if (has_pending_interrupt()) {
+                        instCount += sleepAdv;
                         try {
                             if (((wread32(0xE000ED10) >>> 0) >> 2) & 1) {
                                 if (standby && typeof pwr_wakeup_standby === 'function') pwr_wakeup_standby();

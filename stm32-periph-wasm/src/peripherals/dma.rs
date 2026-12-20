@@ -149,10 +149,18 @@ impl Dma {
         self.f1_seats
     }
 
-    /// F1 channel count: DMA1 = 7 channels, DMA2 = 5 (F1 repo
-    /// dma.rs: DMA2 carries channels 1..5, IRQs 56..60); WB0's single
-    /// "DMA" carries 8 (DMA_CCR1..DMA_CCR8 in stm32wb09.svd).
+    /// F1 channel count: DMA1 = 7 channels, DMA2 = 5 by default (F103
+    /// high-density), widened from SVD-parsed `f1_seats` on 7/8-channel
+    /// maps (WB55/L4/G4); WB0's single "DMA" carries 8 (DMA_CCR1..8).
     fn f1_channels(&self) -> usize {
+        if self.name == "DMA2" {
+            if let Some(seats) = &self.f1_seats {
+                let n = seats.iter().rposition(|&s| s >= 0).map_or(0, |i| i + 1);
+                if n > 5 {
+                    return n.min(8);
+                }
+            }
+        }
         match self.name.as_str() {
             "DMA2" => 5,
             "DMA" => 8,

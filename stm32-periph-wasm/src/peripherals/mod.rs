@@ -6227,7 +6227,18 @@ impl Peripherals {
         let (addr, byte_offset) = if Self::is_register(addr) {
             Self::align_addr_4(addr)
         } else { (addr, 0) };
-        if byte_offset != 0 && Self::is_register(addr) {
+        let is_byte_prio = (0xE000_ED18..0xE000_ED24).contains(&addr)
+            || (0xE000_E400..0xE000_E600).contains(&addr);
+        if is_byte_prio && size > 0 && size < 4 {
+            // ARMv7-M/v8-M SHPR1..3 and NVIC->IPR are byte-addressable R/W
+            // priority registers: preserve both lower and upper bytes on
+            // sub-word stores (otherwise strb to PendSV @ED22 zeroes SysTick @ED23).
+            let v = self.read(sys, addr, 4);
+            let width_bits = (size as u32) * 8;
+            let shift = (byte_offset as u32) * 8;
+            let mask = ((1u32 << width_bits) - 1).wrapping_shl(shift);
+            value = (v & !mask) | (value.wrapping_shl(shift) & mask);
+        } else if byte_offset != 0 && Self::is_register(addr) {
             let v = self.read(sys, addr, 4);
             value = (value << 8 * byte_offset) | (v & (0xFFFF_FFFF >> (32 - 8 * byte_offset)));
         }

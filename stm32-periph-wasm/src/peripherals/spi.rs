@@ -1009,6 +1009,10 @@ impl Peripheral for Spi {
                         self.rx_pending = true; // RXNE: CRC word waiting
                         if crate::system::dma_write_active() && self.rx_fifo.len() < 8192 {
                             self.rx_fifo.push_back(rx);
+                        } else if !crate::system::dma_write_active() {
+                            // A polled DR write starts a fresh single-slot
+                            // transfer; stale DMA RX backlog must not shadow it.
+                            self.rx_fifo.clear();
                         }
                         self.cr1 &= !(1 << 12); // CRCNEXT self-clears
                         // NOTE: no SR→DR clear here (unlike the data path):
@@ -1043,9 +1047,14 @@ impl Peripheral for Spi {
                         self.tap_observe(sys, &device, value as u8);
                     }
                     // Queue for DMA RX draining (see rx_fifo doc);
-                    // polled writes keep single-slot semantics.
+                    // polled writes keep single-slot semantics and discard
+                    // any stale DMA RX backlog (e.g. from a prior TX-only
+                    // DMA burst such as SD CMD24 or an un-drained CMD17
+                    // trailing read) so it cannot shadow the polled reply.
                     if crate::system::dma_write_active() && self.rx_fifo.len() < 8192 {
                         self.rx_fifo.push_back(self.rx_buffer);
+                    } else if !crate::system::dma_write_active() {
+                        self.rx_fifo.clear();
                     }
                     // OVR: the previous byte was never drained. (rx_buffer
                     // is 0 both reset and after a DR read, so any nonzero

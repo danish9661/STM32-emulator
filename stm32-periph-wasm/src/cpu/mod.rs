@@ -3035,6 +3035,9 @@ impl Cpu {
                     let n = thumb::fused_audioloop(self, sys, mem, pc, op, budget.saturating_sub(done));
                     if n > 0 {
                         n
+                    } else if (op & 0xFFC0) == 0x6840 {
+                        let nd = thumb::fused_dwt_delay_loop(self, sys, mem, pc, op, budget.saturating_sub(done), done & 15);
+                        if nd > 0 { nd } else { thumb::fused_poll(self, sys, mem, pc, op) }
                     } else {
                         thumb::fused_poll(self, sys, mem, pc, op)
                     }
@@ -3064,6 +3067,21 @@ impl Cpu {
                 && !trace_on
             {
                 thumb::fused_memcpy(self, sys, mem, pc, op, budget.saturating_sub(done))
+            } else if (op & 0xF800) == 0xE800
+                && !self.m0_strict
+                && self.it_n == 0
+                && !self.it_pred
+                && !trace_on
+            {
+                let n = thumb::fused_cyccnt_poll(self, sys, mem, pc, op, budget.saturating_sub(done));
+                if n > 0 { n } else { thumb::fused_i2c_cyccnt_poll(self, sys, mem, pc, op, budget.saturating_sub(done), done & 15) }
+            } else if (op & 0xFF00) == 0x4D00
+                && !self.m0_strict
+                && self.it_n == 0
+                && !self.it_pred
+                && !trace_on
+            {
+                thumb::fused_freertos_idle_spin(self, sys, mem, pc, op, budget.saturating_sub(done))
             } else if (op & 0xF800) == 0xF000
                 && !self.m0_strict
                 && self.it_n == 0

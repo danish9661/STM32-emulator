@@ -4,6 +4,7 @@ use super::Peripheral;
 pub struct Exti {
     imr: u32, emr: u32, rtsr: u32, ftsr: u32, swier: u32, pr: u32,
     last_state: u32,
+    last_ports: [u8; 16],
     snapshot_init: bool,
     /// WB55 EXTI reseating (stm32wb55xx.svd EXTI @0x58000800): the
     /// trigger/pending group splits into *1 (lines 0-21+31) at
@@ -110,6 +111,7 @@ impl Default for Exti {
         Self {
             imr: 0, emr: 0, rtsr: 0, ftsr: 0, swier: 0, pr: 0,
             last_state: 0,
+            last_ports: [0; 16],
             snapshot_init: false,
             wb_layout: false,
             f3_layout: false,
@@ -183,23 +185,19 @@ impl Exti {
 
     fn h7_store_get(&self, off: u32) -> u32 { self.h7_store.get(&off).copied().unwrap_or(0) }
 
+    /// Selected port code for an EXTI line (0..15).
+    fn line_port(&self, sys: &System, line: u8) -> u8 {
+        if (self.g0_layout || self.v8m_layout) && line < 16 {
+            let mask: u32 = if self.v8m_layout { 0xFF } else { 0x7 };
+            return ((self.exticr_g0[(line / 4) as usize] >> (8 * (line % 4))) & mask) as u8;
+        }
+        sys.p.syscfg.borrow().line_port(line).unwrap_or_else(|| line % 11)
+    }
+
     /// Current logical level of an EXTI line: the GPIO pin value of the port
     /// selected by SYSCFG EXTICR (defaults to port A per reset value).
     fn line_level(&mut self, sys: &System, line: u8) -> bool {
-        // G071: EXTICR1-4 live in the EXTI block (SYSCFG has none) —
-        // 3-bit port fields, 4 lines per register, line L at
-        // EXTICR[L/4] bits [8*(L%4) +2 : 8*(L%4)] (CMSIS G071
-        // EXTI_EXTICR1_EXTI0_Msk 0x7 << (8*i)).
-        if (self.g0_layout || self.v8m_layout) && line < 16 {
-            // G0: 3-bit port fields. v8m: full-byte port codes
-            // (U5/H5/L5 PA-PH = 0-7; N6 continues PN=8, PO=9...).
-            let mask: u32 = if self.v8m_layout { 0xFF } else { 0x7 };
-            let port = ((self.exticr_g0[(line / 4) as usize] >> (8 * (line % 4))) & mask) as u8;
-            let mut gpio = sys.p.gpio.borrow_mut();
-            return (gpio.read_port(sys, port) >> line) & 1 != 0;
-        }
-        let port = sys.p.syscfg.borrow().line_port(line)
-            .unwrap_or_else(|| (line as u8) % 11);
+        let port = self.line_port(sys, line);
         let mut gpio = sys.p.gpio.borrow_mut();
         (gpio.read_port(sys, port) >> line) & 1 != 0
     }
@@ -210,7 +208,18 @@ impl Exti {
         let mut pr_fall = 0u32;
         for line in 0..16 {
             let bit = 1 << line;
-            let level = self.line_level(sys, line as u8);
+            let port = self.line_port(sys, line as u8);
+            let level = {
+                let mut gpio = sys.p.gpio.borrow_mut();
+                (gpio.read_port(sys, port) >> line) & 1 != 0
+            };
+            // Re-baseline without latching a spurious edge when SYSCFG_EXTICR
+            // switches which GPIO port drives this EXTI line.
+            if port != self.last_ports[line] {
+                self.last_ports[line] = port;
+                if level { self.last_state |= bit; } else { self.last_state &= !bit; }
+                continue;
+            }
             let was = (self.last_state >> line) & 1 != 0;
             if level != was {
                 if level && self.rtsr & bit != 0 { pr_new |= bit; pr_rise |= bit; }
@@ -750,6 +759,7 @@ impl Peripheral for Exti {
     fn tick(&mut self, sys: &System) {
         if !self.snapshot_init {
             for line in 0..16 {
+                self.last_ports[line] = self.line_port(sys, line as u8);
                 let level = self.line_level(sys, line as u8);
                 if level { self.last_state |= 1 << line; } else { self.last_state &= !(1 << line); }
             }
