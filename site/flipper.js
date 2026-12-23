@@ -577,22 +577,34 @@ async function runPhases(firmware, token) {
     return;
   }
   if (token !== bootToken) return;
-  // Official Flipper 1.5.1 (CM4-only, no Core2 M0+ firmware):
-  // furi_hal_crypto_store_load_key (@0x080044e4) leaks crypto_mutex when
-  // furi_hal_bt_is_alive() is 0 (0x08004524 skips furi_mutex_release), so
+  // Flipper Zero 1.4/1.5-family firmwares (CM4-only, no Core2 M0+ firmware):
+  // furi_hal_crypto_store_load_key leaks crypto_mutex when
+  // furi_hal_bt_is_alive() is 0 (0x30 0xb3 skips furi_mutex_release), so
   // DesktopSrv's startup call to furi_hal_crypto_enclave_verify_key
-  // (@0x080046f4) self-deadlocks before view_dispatcher_run(). Returning 0
-  // from enclave_verify_key lets DesktopSrv start cleanly without Core2.
-  if (
-    firmware instanceof Uint8Array &&
-    firmware.length > 0x04700 &&
-    firmware[0x04524] === 0x30 && firmware[0x04525] === 0xb3 &&
-    firmware[0x046f4] === 0x2d && firmware[0x046f5] === 0xe9 &&
-    firmware[0x046f6] === 0xf0 && firmware[0x046f7] === 0x4f
-  ) {
-    firmware = firmware.slice();
-    firmware[0x046f4] = 0x00; firmware[0x046f5] = 0x20; // movs r0, #0
-    firmware[0x046f6] = 0x70; firmware[0x046f7] = 0x47; // bx lr
+  // self-deadlocks before view_dispatcher_run() (buttons never respond).
+  // Match the exact signature pair (works on Official 1.5.1, Momentum,
+  // Unleashed, RogueMaster, and compatible builds) and return 0 from
+  // enclave_verify_key in memory only (binaries on disk stay untouched).
+  if (firmware instanceof Uint8Array && firmware.length > 0x05000) {
+    const loadSig = [0x06, 0x46, 0x30, 0xb3, 0x16, 0x4b, 0x1c, 0x70, 0x16, 0x4c, 0x23, 0x68, 0x23, 0xf0, 0x01, 0x03];
+    const verifySig = [0x2d, 0xe9, 0xf0, 0x4f, 0x0e, 0x46, 0x85, 0xb0, 0x07, 0x46, 0x18, 0xb9, 0x4f, 0xf0];
+    const findSig = (sig, start, end) => {
+      const lim = Math.min(end, firmware.length - sig.length);
+      outer: for (let i = start; i <= lim; i++) {
+        for (let j = 0; j < sig.length; j++) if (firmware[i + j] !== sig[j]) continue outer;
+        return i;
+      }
+      return -1;
+    };
+    const loadOff = findSig(loadSig, 0x03000, 0x09000);
+    if (loadOff >= 0) {
+      const verifyOff = findSig(verifySig, loadOff, loadOff + 0x400);
+      if (verifyOff >= 0) {
+        firmware = firmware.slice();
+        firmware[verifyOff] = 0x00; firmware[verifyOff + 1] = 0x20; // movs r0, #0
+        firmware[verifyOff + 2] = 0x70; firmware[verifyOff + 3] = 0x47; // bx lr
+      }
+    }
   }
   try {
     emu = await createEmulator({
@@ -723,6 +735,8 @@ function startFirmware(firmware, label) {
   startupSeen = false; fineDone = 0; instTotal = 0; uartBuf = ''; lcdHash = -1;
   spdLastInst = 0; spdMips = 0; stats.slices = 0;
   const ue = $('uart'); if (ue) ue.textContent = '';
+  const ds = $('deviceSub');
+  if (ds) ds.innerHTML = `${label} (CM4) &middot; STM32WB55RG @ 64 MHz &middot; ST756x LCD 128&times;64 &middot; peers: BQ27220 gauge &middot; BQ25896 charger &middot; CC1101 Sub-GHz &middot; microSD FAT16`;
   setStatus(label + ' — loading…');
   runPhases(firmware, token).catch((e) => {
     if (token !== bootToken) return;
